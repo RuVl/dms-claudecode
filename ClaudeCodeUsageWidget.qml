@@ -106,6 +106,29 @@ PluginComponent {
     property string displayFiveHourReset: currentPd && currentPd.fiveHourReset !== undefined ? currentPd.fiveHourReset : fiveHourReset
     property real displaySevenDayUtil: currentPd && currentPd.sevenDayUtil !== undefined ? currentPd.sevenDayUtil : sevenDayUtil
     property string displaySevenDayReset: currentPd && currentPd.sevenDayReset !== undefined ? currentPd.sevenDayReset : sevenDayReset
+    // By profile, as the script prints it (usage_details there)
+    property var profileDetails: ({})
+    readonly property var displayDetails: profileDetails[selectedProfile === "all" ? profileNames.split(",")[0] : selectedProfile] || ({})
+    readonly property var usageRows: {
+        var rows = (displayDetails.limits || []).map(function (l) {
+            // Its own reset only if it isn't the one of the whole week
+            var apart = Math.abs(new Date(l.reset) - new Date(displaySevenDayReset)) > 60000;
+            var left = apart ? timeLeft(l.reset) : "";
+            return {
+                name: l.name,
+                percent: l.percent,
+                value: Math.round(l.percent) + "%" + (left ? " · " + left : "")
+            };
+        });
+        var extra = displayDetails.extra;
+        if (extra)
+            rows.push({
+                name: tr("Extra usage"),
+                percent: extra.percent,
+                value: extraLabel(extra)
+            });
+        return rows;
+    }
     property string displayAuthState: scriptFailed ? "error" : currentPd && currentPd.authState !== undefined ? currentPd.authState : authState
     // "" (not yet known) counts as fine so nothing flashes before the first run
     readonly property bool authOk: !scriptFailed && (authState === "" || authState === "ok")
@@ -252,6 +275,34 @@ PluginComponent {
     function resetSince(resetIso, lastRun, now) {
         var resetMs = resetIso ? new Date(resetIso).getTime() : NaN;
         return resetMs > lastRun && resetMs <= now;
+    }
+
+    // "2d 5h", "3h 07m", or "" if it is over or unknown.
+    function timeLeft(resetIso) {
+        var minutes = Math.floor((new Date(resetIso).getTime() - countdownNow) / 60000);
+        if (!(minutes > 0))
+            return "";
+        var hours = Math.floor(minutes / 60);
+        if (hours >= 24)
+            return Math.floor(hours / 24) + "d " + hours % 24 + "h";
+        return hours + "h " + (minutes % 60 < 10 ? "0" : "") + minutes % 60 + "m";
+    }
+
+    // "$3.20 / $20.00", as far as the amounts are known.
+    function extraLabel(extra) {
+        if (typeof extra.used !== "number")
+            return Math.round(extra.percent) + "%";
+        var money = function (n) {
+            return extra.currency === "USD" ? "$" + n.toFixed(2) : n.toFixed(2) + " " + extra.currency;
+        };
+        return money(extra.used) + (typeof extra.limit === "number" ? " / " + money(extra.limit) : "");
+    }
+
+    // "Claude Code 12% · Chats 3%"
+    function sourcesLabel(sources) {
+        return (sources || []).map(function (s) {
+            return s.name + " " + (s.percent < 1 ? "<1" : Math.round(s.percent)) + "%";
+        }).join(" · ");
     }
 
     // "name=tokens,name=tokens" to [{ modelName, modelTokens }], most used first.
@@ -664,6 +715,16 @@ PluginComponent {
             break;
         case "PROFILE_AUTH_STATE":
             profileData = parseProfileString(val, "authState");
+            break;
+        case "PROFILE_DETAILS":
+            // Printed on every run: a new object would rebuild the rows
+            if (val !== JSON.stringify(profileDetails)) {
+                try {
+                    profileDetails = JSON.parse(val);
+                } catch (e) {
+                    profileDetails = {};
+                }
+            }
             break;
         case "PROFILE_DAILY":
             {
@@ -1195,106 +1256,168 @@ PluginComponent {
                     height: sevenDayContent.implicitHeight + Theme.spacingM * 2
                     color: Theme.surfaceContainerHigh
 
-                    Row {
+                    Column {
                         id: sevenDayContent
                         opacity: root.displayAuthOk ? 1 : 0.45
                         anchors.fill: parent
                         anchors.margins: Theme.spacingM
-                        spacing: Theme.spacingM
+                        spacing: Theme.spacingS
 
-                        Canvas {
-                            id: weeklySmallRing
-                            width: 72
-                            height: 72
-                            anchors.verticalCenter: parent.verticalCenter
-                            renderStrategy: Canvas.Cooperative
+                        Row {
+                            width: parent.width
+                            spacing: Theme.spacingM
 
-                            property real percent: root.displaySevenDayUtil
-                            onPercentChanged: requestPaint()
-                            property color trackColor: Theme.surfaceVariant
-                            onTrackColorChanged: requestPaint()
-                            property color fillColor: root.progressColor(percent)
-                            onFillColorChanged: requestPaint()
-                            property var pace: root.sevenDayPace
-                            onPaceChanged: requestPaint()
+                            Canvas {
+                                id: weeklySmallRing
+                                width: 72
+                                height: 72
+                                anchors.verticalCenter: parent.verticalCenter
+                                renderStrategy: Canvas.Cooperative
 
-                            onPaint: {
-                                var ctx = getContext("2d");
-                                ctx.reset();
-                                var cx = width / 2, cy = height / 2, r = 28, lw = 6;
+                                property real percent: root.displaySevenDayUtil
+                                onPercentChanged: requestPaint()
+                                property color trackColor: Theme.surfaceVariant
+                                onTrackColorChanged: requestPaint()
+                                property color fillColor: root.progressColor(percent)
+                                onFillColorChanged: requestPaint()
+                                property var pace: root.sevenDayPace
+                                onPaceChanged: requestPaint()
 
-                                ctx.beginPath();
-                                ctx.arc(cx, cy, r, 0, 2 * Math.PI);
-                                ctx.lineWidth = lw;
-                                ctx.strokeStyle = trackColor;
-                                ctx.stroke();
+                                onPaint: {
+                                    var ctx = getContext("2d");
+                                    ctx.reset();
+                                    var cx = width / 2, cy = height / 2, r = 28, lw = 6;
 
-                                var pct = percent / 100;
-                                if (pct > 0) {
                                     ctx.beginPath();
-                                    ctx.arc(cx, cy, r, -Math.PI / 2, -Math.PI / 2 + 2 * Math.PI * Math.min(pct, 1));
+                                    ctx.arc(cx, cy, r, 0, 2 * Math.PI);
                                     ctx.lineWidth = lw;
-                                    ctx.strokeStyle = fillColor;
-                                    ctx.lineCap = "round";
+                                    ctx.strokeStyle = trackColor;
                                     ctx.stroke();
+
+                                    var pct = percent / 100;
+                                    if (pct > 0) {
+                                        ctx.beginPath();
+                                        ctx.arc(cx, cy, r, -Math.PI / 2, -Math.PI / 2 + 2 * Math.PI * Math.min(pct, 1));
+                                        ctx.lineWidth = lw;
+                                        ctx.strokeStyle = fillColor;
+                                        ctx.lineCap = "round";
+                                        ctx.stroke();
+                                    }
+
+                                    root.drawPaceTick(ctx, cx, cy, r, lw, pace);
                                 }
 
-                                root.drawPaceTick(ctx, cx, cy, r, lw, pace);
+                                StyledText {
+                                    anchors.centerIn: parent
+                                    text: Math.round(root.displaySevenDayUtil) + "%"
+                                    font.pixelSize: 14
+                                    font.weight: Font.DemiBold
+                                    color: Theme.surfaceText
+                                }
                             }
 
-                            StyledText {
-                                anchors.centerIn: parent
-                                text: Math.round(root.displaySevenDayUtil) + "%"
-                                font.pixelSize: 14
-                                font.weight: Font.DemiBold
-                                color: Theme.surfaceText
+                            Column {
+                                width: Math.max(0, parent.width - weeklySmallRing.width - parent.spacing)
+                                anchors.verticalCenter: parent.verticalCenter
+                                spacing: Theme.spacingXS
+
+                                StyledText {
+                                    width: parent.width
+                                    text: root.tr("7-Day Usage") + " · " + Math.round(root.displaySevenDayUtil) + "%"
+                                    font.pixelSize: Theme.fontSizeMedium
+                                    font.weight: Font.Medium
+                                    color: Theme.surfaceText
+                                    wrapMode: Text.WordWrap
+                                }
+                                StyledText {
+                                    width: parent.width
+                                    text: root.paceLabel(root.sevenDayPace)
+                                    visible: root.showPacing && text !== ""
+                                    font.pixelSize: Theme.fontSizeSmall
+                                    color: root.paceColor(root.sevenDayPace.status)
+                                    wrapMode: Text.WordWrap
+                                }
+                                StyledText {
+                                    width: parent.width
+                                    text: {
+                                        var parts = [];
+                                        if (root.displayWeekSessions > 0)
+                                            parts.push(root.displayWeekSessions + " " + root.tr("sessions"));
+                                        if (root.displayWeekMessages > 0)
+                                            parts.push(root.displayWeekMessages + " " + root.tr("msgs"));
+                                        return parts.join(" · ");
+                                    }
+                                    font.pixelSize: Theme.fontSizeSmall
+                                    color: Theme.surfaceVariantText
+                                    visible: text !== ""
+                                    wrapMode: Text.WordWrap
+                                }
+                                StyledText {
+                                    width: parent.width
+                                    text: root.displaySevenDayCountdown ? root.tr("Resets in") + " " + root.displaySevenDayCountdown : ""
+                                    font.pixelSize: Theme.fontSizeSmall
+                                    color: Theme.surfaceVariantText
+                                    visible: root.displaySevenDayCountdown !== ""
+                                    wrapMode: Text.WordWrap
+                                }
                             }
                         }
 
-                        Column {
-                            width: Math.max(0, parent.width - weeklySmallRing.width - parent.spacing)
-                            anchors.verticalCenter: parent.verticalCenter
-                            spacing: Theme.spacingXS
+                        // Limits of single models, and paid usage beyond the plan
+                        Repeater {
+                            model: root.usageRows
+                            delegate: Column {
+                                id: usageRow
+                                required property var modelData
+                                width: sevenDayContent.width
+                                spacing: 3
 
-                            StyledText {
-                                width: parent.width
-                                text: root.tr("7-Day Usage") + " · " + Math.round(root.displaySevenDayUtil) + "%"
-                                font.pixelSize: Theme.fontSizeMedium
-                                font.weight: Font.Medium
-                                color: Theme.surfaceText
-                                wrapMode: Text.WordWrap
-                            }
-                            StyledText {
-                                width: parent.width
-                                text: root.paceLabel(root.sevenDayPace)
-                                visible: root.showPacing && text !== ""
-                                font.pixelSize: Theme.fontSizeSmall
-                                color: root.paceColor(root.sevenDayPace.status)
-                                wrapMode: Text.WordWrap
-                            }
-                            StyledText {
-                                width: parent.width
-                                text: {
-                                    var parts = [];
-                                    if (root.displayWeekSessions > 0)
-                                        parts.push(root.displayWeekSessions + " " + root.tr("sessions"));
-                                    if (root.displayWeekMessages > 0)
-                                        parts.push(root.displayWeekMessages + " " + root.tr("msgs"));
-                                    return parts.join(" · ");
+                                Item {
+                                    width: parent.width
+                                    height: usageRowName.implicitHeight
+
+                                    StyledText {
+                                        id: usageRowName
+                                        anchors.left: parent.left
+                                        anchors.right: usageRowValue.left
+                                        anchors.rightMargin: Theme.spacingS
+                                        elide: Text.ElideRight
+                                        text: usageRow.modelData.name
+                                        font.pixelSize: Theme.fontSizeSmall
+                                        color: Theme.surfaceText
+                                    }
+                                    StyledText {
+                                        id: usageRowValue
+                                        anchors.right: parent.right
+                                        text: usageRow.modelData.value
+                                        font.pixelSize: Theme.fontSizeSmall
+                                        color: Theme.surfaceVariantText
+                                    }
                                 }
-                                font.pixelSize: Theme.fontSizeSmall
-                                color: Theme.surfaceVariantText
-                                visible: text !== ""
-                                wrapMode: Text.WordWrap
+
+                                Rectangle {
+                                    width: parent.width
+                                    height: 4
+                                    radius: 2
+                                    color: Theme.surfaceVariant
+
+                                    Rectangle {
+                                        width: parent.width * Math.max(0, Math.min(usageRow.modelData.percent / 100, 1))
+                                        height: parent.height
+                                        radius: 2
+                                        color: root.progressColor(usageRow.modelData.percent)
+                                    }
+                                }
                             }
-                            StyledText {
-                                width: parent.width
-                                text: root.displaySevenDayCountdown ? root.tr("Resets in") + " " + root.displaySevenDayCountdown : ""
-                                font.pixelSize: Theme.fontSizeSmall
-                                color: Theme.surfaceVariantText
-                                visible: root.displaySevenDayCountdown !== ""
-                                wrapMode: Text.WordWrap
-                            }
+                        }
+
+                        StyledText {
+                            width: parent.width
+                            text: root.sourcesLabel(root.displayDetails.sources)
+                            visible: text !== ""
+                            font.pixelSize: Theme.fontSizeSmall
+                            color: Theme.surfaceVariantText
+                            wrapMode: Text.WordWrap
                         }
                     }
                 }

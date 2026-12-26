@@ -29,6 +29,8 @@ var strings = {
         { fr: "Semaine", es: "Semana" },
     "Month":
         { fr: "Mois", es: "Mes" },
+    "Extra usage":
+        { fr: "Utilisation supplémentaire", es: "Uso adicional" },
     "Models This Week":
         { fr: "Modèles cette semaine", es: "Modelos esta semana" },
     "Since":
