@@ -6,9 +6,14 @@ trap 'rm -rf "$TMPDIR_ROOT"' EXIT
 
 CLAUDE_DIR="${HOME}/.claude"
 STATS_CACHE="${CLAUDE_DIR}/stats-cache.json"
-PRICING_CACHE="${CLAUDE_DIR}/pricing-cache.json"
-USAGE_CACHE="${CLAUDE_DIR}/usage-cache.json"
 USAGE_CACHE_TTL=90  # seconds, below the 2 min minimum refresh interval
+SCRIPT_CACHE="${XDG_CACHE_HOME:-${HOME}/.cache}/dms-claude-usage"
+# With only a custom CLAUDE_CONFIG_DIR there may be no ~/.claude to write to
+CACHE_DIR="$CLAUDE_DIR"
+[ -d "$CACHE_DIR" ] || { CACHE_DIR="$SCRIPT_CACHE"; mkdir -p "$CACHE_DIR" 2>/dev/null || true; }
+PRICING_CACHE="${CACHE_DIR}/pricing-cache.json"
+USAGE_CACHE="${CACHE_DIR}/usage-cache.json"
+PRICING_RETRY=3600  # seconds between attempts to refresh the prices
 LITELLM_URL="https://raw.githubusercontent.com/BerriAI/litellm/main/model_prices_and_context_window.json"
 
 CLAUDE_VERSION=$(claude --version 2>/dev/null | head -1 | grep -oP '[\d.]+' || echo "2.0.0")
@@ -46,66 +51,93 @@ ALLTIME_MESSAGES=0
 FIRST_SESSION="unknown"
 
 # --- Pricing cache (refresh once per day from LiteLLM) ---
+# .by_id   prices per model id, without provider prefix or date suffix
+# .models  prices per family, those of its newest version: for unknown ids
 PRICING_JSON=""
 refresh_pricing() {
-    local raw
-    raw=$(curl -s --max-time 10 "$LITELLM_URL" 2>/dev/null) || return 1
-    # Dynamically extract pricing for all Claude model families
-    # Pattern: "claude-{family}-{major}-{minor}" (no date suffix, no provider prefix)
-    # Groups by family name, takes the latest version per family
-    local result
-    result=$(echo "$raw" | jq -c '{
-        updated: "'"$TODAY"'",
-        models: ([to_entries[]
-            | select(.key | test("^claude-[a-z]+-[0-9]+-[0-9]+$"))
-            | select(.value.input_cost_per_token > 0)
-            | {
-                family: (.key | split("-") | .[1]),
-                key: .key,
-                value: .value
-              }
-        ] | group_by(.family)
-          | map(sort_by(.key) | last
-              | {key: .family, value: {
-                    input: .value.input_cost_per_token,
-                    output: .value.output_cost_per_token,
-                    cache_read: .value.cache_read_input_token_cost,
-                    cache_write: .value.cache_creation_input_token_cost
-                }})
-          | from_entries)
-    }' 2>/dev/null) || return 1
-    # Fetch USD→EUR exchange rate from ECB via Frankfurter
-    local eur_rate
-    eur_rate=$(curl -s --max-time 5 "https://api.frankfurter.app/latest?from=USD&to=EUR" 2>/dev/null \
+    local result eur_rate cache_tmp="${PRICING_CACHE}.${BASHPID}.tmp"
+    result=$(curl -sL --compressed --max-time 10 "$LITELLM_URL" 2>/dev/null | jq -c --arg today "$TODAY" '
+        def model_id: sub("-v[0-9]+(:[0-9]+)?$"; "") | sub("-[0-9]{8}$"; "");
+        # claude-opus-5 is [5,0], claude-opus-5-10 is [5,10]
+        def version: capture("^claude-[a-z]+-(?<major>[0-9]+)(-(?<minor>[0-9]{1,2}))?$")
+            | [(.major | tonumber), (.minor // "0" | tonumber)];
+        def prices($suffix): {
+            input: .["input_cost_per_token" + $suffix],
+            output: .["output_cost_per_token" + $suffix],
+            cache_read: .["cache_read_input_token_cost" + $suffix],
+            cache_write: .["cache_creation_input_token_cost" + $suffix],
+            cache_write_1h: .["cache_creation_input_token_cost_above_1hr" + $suffix]
+        };
+        def long_context: [keys[] | capture("^input_cost_per_token_above_(?<k>[0-9]+)k_tokens$").k | tonumber]
+            | min;
+        ([to_entries[]
+            | select(.key | test("^claude-"))
+            | select((.value.input_cost_per_token // 0) > 0)
+            | (.key | model_id) as $id
+            | {key: $id, dated: (.key != $id), value: (.value | long_context as $k | prices("") + {
+                fast: .provider_specific_entry.fast,
+                us: .provider_specific_entry.us,
+                long: (if $k then prices("_above_\($k)k_tokens") + {above: ($k * 1000)} else null end)
+              })}]
+            # The plain id comes last, so it wins over dated entries
+            | sort_by(.dated | not) | from_entries) as $by_id
+        | {
+            updated: $today,
+            models: ($by_id | to_entries | map(. + {version: ([.key | version] | first)}) | map(select(.version))
+                | group_by(.key | split("-")[1])
+                | map(max_by(.version) | {key: (.key | split("-")[1]), value: .value})
+                | from_entries),
+            by_id: $by_id
+        } | select(.models | length > 0)' 2>/dev/null) || return 1
+    [ -n "$result" ] || return 1
+
+    # USD→EUR exchange rate from the ECB via Frankfurter; the last known one if it fails
+    eur_rate=$(curl -sL --max-time 5 "https://api.frankfurter.dev/v1/latest?base=USD&symbols=EUR" 2>/dev/null \
         | jq -r '.rates.EUR // empty' 2>/dev/null) || eur_rate=""
-    if [ -n "$eur_rate" ] && [[ "$eur_rate" =~ ^[0-9]+\.?[0-9]*$ ]]; then
-        result=$(echo "$result" | jq -c '. + {usd_eur_rate: '"$eur_rate"'}' 2>/dev/null)
+    if ! [[ "$eur_rate" =~ ^[0-9]+\.?[0-9]*$ ]]; then
+        eur_rate=$(jq -r '.usd_eur_rate | numbers' "$PRICING_CACHE" 2>/dev/null) || eur_rate=""
     fi
 
-    # Validate that we got at least one model with pricing
-    local check
-    check=$(echo "$result" | jq -r '.models | to_entries | length' 2>/dev/null) || return 1
-    [ "$check" -gt 0 ] 2>/dev/null && echo "$result" > "$PRICING_CACHE" && return 0
+    if echo "$result" | jq -c --argjson rate "${eur_rate:-null}" '. + {usd_eur_rate: $rate}' > "$cache_tmp" 2>/dev/null; then
+        mv -f "$cache_tmp" "$PRICING_CACHE" 2>/dev/null && return 0
+    fi
+    rm -f "$cache_tmp"
     return 1
 }
 
-if [ -f "$PRICING_CACHE" ]; then
-    cached_date=$(jq -r '.updated // ""' "$PRICING_CACHE" 2>/dev/null || echo "")
-    if [ "$cached_date" != "$TODAY" ]; then
-        refresh_pricing || true
-    fi
-    PRICING_JSON=$(cat "$PRICING_CACHE")
-else
-    refresh_pricing || true
-    [ -f "$PRICING_CACHE" ] && PRICING_JSON=$(cat "$PRICING_CACHE")
-fi
+# At most one attempt per PRICING_RETRY, whether it works or not: an unreachable
+# server must not cost its timeout on every refresh.
+pricing_attempt_due() {
+    local marker="${SCRIPT_CACHE}/pricing-attempt" last
+    last=$(stat -c %Y "$marker" 2>/dev/null) || last=0
+    [ $(($(date +%s) - last)) -ge "$PRICING_RETRY" ] || return 1
+    { mkdir -p "$SCRIPT_CACHE" && : > "$marker"; } 2>/dev/null || true
+}
 
-# Build awk-friendly pricing string: "opus:input:output:cache_read:cache_write,sonnet:...,haiku:..."
+if [ -f "$PRICING_CACHE" ]; then
+    # Files from before .by_id existed are outdated too
+    cached_date=$(jq -r 'if .by_id then .updated // "" else "" end' "$PRICING_CACHE" 2>/dev/null || echo "")
+    if [ "$cached_date" != "$TODAY" ] && pricing_attempt_due; then
+        # In the background: this run makes do with the old prices
+        refresh_pricing > /dev/null 2>&1 < /dev/null &
+    fi
+elif pricing_attempt_due; then
+    refresh_pricing || true
+fi
+[ -f "$PRICING_CACHE" ] && PRICING_JSON=$(cat "$PRICING_CACHE")
+
+# Prices for awk, comma-separated, one entry per model id and per family:
+# name:input:output:cache_read:cache_write:cache_write_1h:fast:us:limit:<the five prices above the limit>
 PRICING_AWK=""
 USD_EUR_RATE="0"
 if [ -n "$PRICING_JSON" ]; then
     PRICING_AWK=$(echo "$PRICING_JSON" | jq -r '
-        [.models | to_entries[] | "\(.key):\(.value.input):\(.value.output):\(.value.cache_read):\(.value.cache_write)"]
+        def five: .input as $in | [$in, .output // 0, .cache_read // ($in * 0.1),
+            .cache_write // ($in * 1.25), .cache_write_1h // ($in * 2)];
+        [(.models // {}), (.by_id // {}) | to_entries[] | .key as $name | .value
+            | [$name] + five + [.fast // 1, .us // 1]
+                + (if .long then [.long.above] + (.long | five) else [0, 0, 0, 0, 0, 0] end)
+            | map(tostring) | join(":")]
         | join(",")' 2>/dev/null || echo "")
     USD_EUR_RATE=$(echo "$PRICING_JSON" | jq -r '.usd_eur_rate // 0' 2>/dev/null || echo "0")
 fi
@@ -139,8 +171,9 @@ count_profile_tokens() {
     done
 
     # Usage: extract_rows <transcript_chunk>
-    # Prints one "date model in out cache_read cache_write session key" row per
-    # assistant record. grep is only a coarse pre-filter: most transcript bytes
+    # Prints one "date model in out cache_read cache_write cache_write_1h mode
+    # session key" row per assistant record; cache_write includes the 1-hour
+    # part, mode names what changes the price. grep is only a coarse pre-filter: most transcript bytes
     # are tool results, and it drops them far faster than jq can parse them.
     # -a: a stray NUL byte must cost one line, not the whole chunk.
     extract_rows() {
@@ -158,7 +191,10 @@ count_profile_tokens() {
                    and (.requestId | type) == "string" and (.requestId | length) > 0)
                then ([.message.id, .requestId] | tojson | @base64)
                else "-" end) as $key
-            | "\($d) \(.message.model // "unknown") \(.message.usage.input_tokens // 0) \(.message.usage.output_tokens // 0) \(.message.usage.cache_read_input_tokens // 0) \(.message.usage.cache_creation_input_tokens // 0) \(.sessionId // "unknown") \($key)"' \
+            | (.message.usage // {}) as $u
+            | ((if $u.speed == "fast" then "fast" else "" end)
+                + (if $u.inference_geo == "us" then "+us" else "" end)) as $mode
+            | "\($d) \(.message.model // "unknown") \($u.input_tokens // 0) \($u.output_tokens // 0) \($u.cache_read_input_tokens // 0) \($u.cache_creation_input_tokens // 0) \($u.cache_creation.ephemeral_1h_input_tokens? // 0) \(if $mode == "" then "-" else $mode end) \(.sessionId // "unknown") \($key)"' \
         || [ $? -eq 5 ]  # 5: some record had an unexpected shape and was skipped
     }
 
@@ -229,7 +265,7 @@ count_profile_tokens() {
     # keeps overlapping refreshes from appending the same rows twice. If the
     # cache can't be used, do a full scan in the temp dir.
     local cache_dir rows_list="${TMPDIR_ROOT}/rows_list_${BASHPID}"
-    cache_dir="${XDG_CACHE_HOME:-${HOME}/.cache}/dms-claude-usage/v3/$(printf '%s|%s|%s' "$proj_dir" "${TZ:-}" "$(readlink -f /etc/localtime 2>/dev/null)" | md5sum | cut -c1-16)"
+    cache_dir="${SCRIPT_CACHE}/v4/$(printf '%s|%s|%s' "$proj_dir" "${TZ:-}" "$(readlink -f /etc/localtime 2>/dev/null)" | md5sum | cut -c1-16)"
     if ! { mkdir -p "$cache_dir" && exec 9>"${cache_dir}/.lock" && flock -w 60 9 \
         && update_rows "$cache_dir" "$rows_list"; } 2>/dev/null; then
         cache_dir="${TMPDIR_ROOT}/rows_${BASHPID}"
@@ -239,7 +275,7 @@ count_profile_tokens() {
     { xargs -0 -r cat -- < "$rows_list"; } 2>/dev/null \
         | awk '
         {
-            key = ($8 == "-") ? "row:" NR : "message:" $8
+            key = ($10 == "-") ? "row:" NR : "message:" $10
             nonzero = ($3 + $4 + $5 + $6 > 0)
             # Streams repeat input/cache counters and increase output. Resumed
             # transcripts can copy the same message with all counters zeroed.
@@ -249,13 +285,14 @@ count_profile_tokens() {
                 split(records[key], previous, " ")
                 billed = (previous[3] + previous[4] + previous[5] + previous[6] > 0)
                 if (!nonzero || (billed && previous[1] <= $1)) {
-                    $1 = previous[1]; $2 = previous[2]; $7 = previous[7]
+                    $1 = previous[1]; $2 = previous[2]
+                    $8 = previous[8]; $9 = previous[9]
                 }
-                for (i = 3; i <= 6; i++)
+                for (i = 3; i <= 7; i++)
                     if (previous[i] + 0 > $i + 0) $i = previous[i]
             }
-            records[key] = sprintf("%s %s %.0f %.0f %.0f %.0f %s",
-                $1, $2, $3, $4, $5, $6, $7)
+            records[key] = sprintf("%s %s %.0f %.0f %.0f %.0f %.0f %s %s",
+                $1, $2, $3, $4, $5, $6, $7, $8, $9)
         }
         END {
             for (key in records) print records[key]
@@ -267,23 +304,40 @@ count_profile_tokens() {
             if (pricing != "") {
                 n = split(pricing, pmodels, ",")
                 for (i = 1; i <= n; i++) {
-                    split(pmodels[i], pp, ":")
-                    price_in[pp[1]] = pp[2] + 0
-                    price_out[pp[1]] = pp[3] + 0
-                    price_cr[pp[1]] = pp[4] + 0
-                    price_cw[pp[1]] = pp[5] + 0
+                    np = split(pmodels[i], pp, ":")
+                    priced[pp[1]] = 1
+                    # 2-6 prices, 7 fast, 8 us, 9 long-context limit, 10-14 prices above it
+                    for (k = 2; k <= np; k++) price[pp[1], k] = pp[k] + 0
                 }
                 has_pricing = 1
             }
         }
+        # us.anthropic.claude-opus-4-8-v1:0, claude-opus-4-5-20251101 -> claude-opus-4-8, -4-5
+        function model_id(name) {
+            sub(/^.*claude-/, "claude-", name)
+            sub(/[[@:].*$/, "", name)
+            sub(/-v[0-9]+$/, "", name)
+            sub(/-[0-9][0-9][0-9][0-9][0-9][0-9][0-9][0-9]$/, "", name)
+            return name
+        }
+        # Also for the old order, claude-3-5-sonnet
+        function family_of(id, name,    parts, n, i) {
+            if (id !~ /^claude-/) return name
+            n = split(id, parts, "-")
+            for (i = 2; i <= n; i++) if (parts[i] ~ /^[a-z]+$/) return parts[i]
+            return name
+        }
+        # Placeholders Claude Code writes itself, not answers of a model
+        $2 == "<synthetic>" { next }
         {
             date = $1; model = $2
             inp = $3 + 0; out = $4 + 0; cr = $5 + 0; cw = $6 + 0
-            sess = $7
+            cw1h = ($7 + 0 > cw) ? cw : $7 + 0
+            mode = $8; sess = $9
             total = inp + out + cr + cw
 
-            n_parts = split(model, mparts, "-")
-            family = (n_parts >= 3 && mparts[1] == "claude") ? mparts[2] : model
+            id = model_id(model)
+            family = family_of(id, model)
 
             day[date] += total
             if (date >= week_start) {
@@ -294,8 +348,14 @@ count_profile_tokens() {
             }
             if (date >= month_start) month_tokens += total
 
-            if (has_pricing && (family in price_in)) {
-                cost = inp * price_in[family] + out * price_out[family] + cr * price_cr[family] + cw * price_cw[family]
+            name = (id in priced) ? id : family
+            if (has_pricing && (name in priced)) {
+                # The limit is on the whole prompt, and so is the higher price
+                k = (price[name, 9] > 0 && inp + cr + cw > price[name, 9]) ? 10 : 2
+                cost = inp * price[name, k] + out * price[name, k + 1] + cr * price[name, k + 2] \
+                    + (cw - cw1h) * price[name, k + 3] + cw1h * price[name, k + 4]
+                if (mode ~ /fast/) cost *= price[name, 7]
+                if (mode ~ /us/) cost *= price[name, 8]
                 day_cost[date] += cost
                 if (date >= week_start) week_cost += cost
                 if (date >= month_start) month_cost += cost
@@ -463,6 +523,8 @@ add_profile() {
 
     # , | : are output delimiters, they cannot survive in a profile name
     name="${name//[,|:]/}"
+    # The widget uses "all" for its aggregate tab
+    [ "$name" = "all" ] && name="all_"
     [ -n "$name" ] || return 0
     [ -n "$dir" ] || return 0
 
@@ -539,7 +601,10 @@ for idx in "${!PROFILE_DIRS[@]}"; do
     if [ "$pname" = "default" ]; then
         prof_cache="$USAGE_CACHE"
     else
-        prof_cache="${CLAUDE_DIR}/usage-cache-${pname}.json"
+        # A name can hold characters a file name can't, or that make two alike
+        safe_name="${pname//[^[:alnum:]._-]/_}"
+        [ "$safe_name" = "$pname" ] || safe_name="${safe_name}-$(printf '%s' "$pname" | cksum | cut -d' ' -f1)"
+        prof_cache="${CACHE_DIR}/usage-cache-${safe_name}.json"
     fi
 
     (
@@ -610,8 +675,9 @@ for idx in "${!TMPFILES[@]}"; do
         p_auth=$(grep "^AUTH_STATE=" "$usage_tmpf" 2>/dev/null | cut -d= -f2- || echo "missing")
     fi
 
-    # Default profile drives the top-level aggregate fields
-    if [ "$pname" = "default" ]; then
+    # The first profile drives the top-level aggregate fields: the default one
+    # if there is one, it is always added first
+    if [ "$idx" -eq 0 ]; then
         SUBSCRIPTION_TYPE="$p_sub"
         RATE_LIMIT_TIER="$p_tier"
         FIVE_HOUR_UTIL="$p_5u"
