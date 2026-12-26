@@ -1114,6 +1114,33 @@ assert_eq "$(usage_field "$OUTPUT47" PROFILES)" "work/eu" "a profile name can ho
 assert_eq "$(grep -c usage "$ENV46/log")" "1" "a profile name with a slash still gets its cache"
 assert_eq "$(usage_field "$(run46 "all=$ENV46/work")" PROFILES)" "all_" "a profile called all does not clash with the All tab"
 
+# --- First start without a connection ---
+ENV48=$(setup_env "test48")
+make_jsonl_line "$TODAY" claude-opus-5-9 10 0 0 0 s > "$ENV48/.claude/projects/test-project/a.jsonl"
+MARKER48="$ENV48/.cache/dms-claude-usage/pricing-attempt"
+run48() { MOCK_PRICES_LOG="$ENV48/log" MOCK_PRICES_FILE="$1" run_script "$ENV48"; }
+run48 "" > /dev/null
+run48 "$PRICES" > /dev/null
+assert_eq "$(wc -l < "$ENV48/log")" "1" "no prices yet: not asked again at once"
+touch -d '3 minutes ago' "$MARKER48"
+run48 "$PRICES" > /dev/null
+for _ in $(seq 40); do [ -f "$ENV48/.claude/pricing-cache.json" ] && break; sleep 0.25; done
+assert_eq "$(usage_field "$(run48 "$PRICES")" TODAY_COST)" "40.00" "no prices yet: asked again within minutes, not an hour"
+
+# --- A price list saved while the exchange rate was unavailable ---
+jq -c '.usd_eur_rate = null' "$ENV48/.claude/pricing-cache.json" > "$ENV48/new" && mv "$ENV48/new" "$ENV48/.claude/pricing-cache.json"
+touch -d '2 hours ago' "$MARKER48"
+run48 "$PRICES" > /dev/null
+for _ in $(seq 40); do grep -q '"usd_eur_rate":0.5' "$ENV48/.claude/pricing-cache.json" && break; sleep 0.25; done
+assert_eq "$(usage_field "$(run48 "$PRICES")" USD_EUR_RATE)" "0.5" "a missing exchange rate is fetched the same day"
+
+# --- Caches of earlier versions ---
+ENV49=$(setup_env "test49")
+make_jsonl_line "$TODAY" claude-opus-5-9 10 0 0 0 s > "$ENV49/.claude/projects/test-project/a.jsonl"
+mkdir -p "$ENV49/.cache/dms-claude-usage/v3/x"
+run_script "$ENV49" > /dev/null
+assert_eq "$(cd "$ENV49/.cache/dms-claude-usage" && echo v*)" "v4" "caches of earlier versions are removed"
+
 # ============================================================
 echo ""
 echo "Results: $PASS passed, $FAIL failed"

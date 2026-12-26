@@ -14,6 +14,7 @@ CACHE_DIR="$CLAUDE_DIR"
 PRICING_CACHE="${CACHE_DIR}/pricing-cache.json"
 USAGE_CACHE="${CACHE_DIR}/usage-cache.json"
 PRICING_RETRY=3600  # seconds between attempts to refresh the prices
+PRICING_FIRST_RETRY=120  # the same while there are none at all
 LITELLM_URL="https://raw.githubusercontent.com/BerriAI/litellm/main/model_prices_and_context_window.json"
 
 CLAUDE_VERSION=$(claude --version 2>/dev/null | head -1 | grep -oP '[\d.]+' || echo "2.0.0")
@@ -105,24 +106,29 @@ refresh_pricing() {
     return 1
 }
 
-# At most one attempt per PRICING_RETRY, whether it works or not: an unreachable
-# server must not cost its timeout on every refresh.
+# Limits the attempts, whether they work or not: an unreachable server must not
+# be asked on every refresh.
+# Usage: pricing_attempt_due <seconds since the last one>
+PRICING_ATTEMPT="${SCRIPT_CACHE}/pricing-attempt"
 pricing_attempt_due() {
-    local marker="${SCRIPT_CACHE}/pricing-attempt" last
-    last=$(stat -c %Y "$marker" 2>/dev/null) || last=0
-    [ $(($(date +%s) - last)) -ge "$PRICING_RETRY" ] || return 1
-    { mkdir -p "$SCRIPT_CACHE" && : > "$marker"; } 2>/dev/null || true
+    local last
+    last=$(stat -c %Y "$PRICING_ATTEMPT" 2>/dev/null) || last=0
+    [ $(($(date +%s) - last)) -ge "$1" ] || return 1
+    { mkdir -p "$SCRIPT_CACHE" && : > "$PRICING_ATTEMPT"; } 2>/dev/null || true
 }
 
 if [ -f "$PRICING_CACHE" ]; then
-    # Files from before .by_id existed are outdated too
-    cached_date=$(jq -r 'if .by_id then .updated // "" else "" end' "$PRICING_CACHE" 2>/dev/null || echo "")
-    if [ "$cached_date" != "$TODAY" ] && pricing_attempt_due; then
+    # Outdated too: files from before .by_id existed, or without an exchange rate
+    cached_date=$(jq -r 'if .by_id and (.usd_eur_rate | type) == "number" then .updated // "" else "" end' "$PRICING_CACHE" 2>/dev/null || echo "")
+    if [ "$cached_date" != "$TODAY" ] && pricing_attempt_due "$PRICING_RETRY"; then
         # In the background: this run makes do with the old prices
         refresh_pricing > /dev/null 2>&1 < /dev/null &
     fi
-elif pricing_attempt_due; then
-    refresh_pricing || true
+elif [ ! -e "$PRICING_ATTEMPT" ]; then
+    # The very first run waits for the prices, once
+    pricing_attempt_due 0 && { refresh_pricing || true; }
+elif pricing_attempt_due "$PRICING_FIRST_RETRY"; then
+    refresh_pricing > /dev/null 2>&1 < /dev/null &
 fi
 [ -f "$PRICING_CACHE" ] && PRICING_JSON=$(cat "$PRICING_CACHE")
 
@@ -266,6 +272,8 @@ count_profile_tokens() {
     # cache can't be used, do a full scan in the temp dir.
     local cache_dir rows_list="${TMPDIR_ROOT}/rows_list_${BASHPID}"
     cache_dir="${SCRIPT_CACHE}/v4/$(printf '%s|%s|%s' "$proj_dir" "${TZ:-}" "$(readlink -f /etc/localtime 2>/dev/null)" | md5sum | cut -c1-16)"
+    # Left by versions with another row format
+    [ -d "${SCRIPT_CACHE}/v4" ] || rm -rf "${SCRIPT_CACHE}"/v[0-9]
     if ! { mkdir -p "$cache_dir" && exec 9>"${cache_dir}/.lock" && flock -w 60 9 \
         && update_rows "$cache_dir" "$rows_list"; } 2>/dev/null; then
         cache_dir="${TMPDIR_ROOT}/rows_${BASHPID}"
