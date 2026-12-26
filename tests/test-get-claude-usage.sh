@@ -33,10 +33,10 @@ setup_env() {
 #   MOCK_USAGE_CODE  HTTP status printed by -w (default 200)
 #   MOCK_USAGE_FAIL  non-empty: exit 6 with no output, like a network failure
 #   MOCK_CURL_LOG    file that gets one line per usage request
-# The LiteLLM price list honours MOCK_PRICES_FILE, MOCK_PRICES_LOG and
-# MOCK_PRICES_SLEEP (seconds).
 #   MOCK_CURL_ARGS   file that gets the arguments of the usage request
 #   MOCK_CURL_STDIN  file that gets its standard input
+# The LiteLLM price list honours MOCK_PRICES_FILE, MOCK_PRICES_LOG and
+# MOCK_PRICES_SLEEP (seconds).
 mock_curl="$TMPDIR_ROOT/curl"
 cat > "$mock_curl" << 'CURLEOF'
 #!/usr/bin/env bash
@@ -1124,6 +1124,15 @@ echo '{"claudeAiOauth":{"accessToken":"secret-token"}}' > "$ENV_ARGV/.claude/.cr
 MOCK_CURL_ARGS="$ENV_ARGV/args" MOCK_CURL_STDIN="$ENV_ARGV/stdin" run_script "$ENV_ARGV" > /dev/null
 assert_eq "$(grep -c secret-token "$ENV_ARGV/args")" "0" "token is not in curl's arguments"
 assert_eq "$(cat "$ENV_ARGV/stdin")" "Authorization: Bearer secret-token" "token is sent as a header through stdin"
+
+# Without jq every figure would be 0: fail instead, so the widget can say so
+ENV_TOOLS=$(setup_env "test-tools")
+mkdir "$ENV_TOOLS/bin"
+for tool in bash mktemp rm; do ln -s "$(command -v $tool)" "$ENV_TOOLS/bin/$tool"; done
+STATUS=0
+OUTPUT_TOOLS=$(HOME="$ENV_TOOLS" PATH="$ENV_TOOLS/bin" bash "$SCRIPT" 2>&1) || STATUS=$?
+assert_eq "$STATUS" "127" "a missing jq is an error"
+assert_eq "$OUTPUT_TOOLS" "get-claude-usage: jq is not installed" "a missing jq is named"
 
 # ============================================================
 echo ""
