@@ -35,12 +35,16 @@ setup_env() {
 #   MOCK_CURL_LOG    file that gets one line per usage request
 # The LiteLLM price list honours MOCK_PRICES_FILE, MOCK_PRICES_LOG and
 # MOCK_PRICES_SLEEP (seconds).
+#   MOCK_CURL_ARGS   file that gets the arguments of the usage request
+#   MOCK_CURL_STDIN  file that gets its standard input
 mock_curl="$TMPDIR_ROOT/curl"
 cat > "$mock_curl" << 'CURLEOF'
 #!/usr/bin/env bash
 case "$*" in
     *api/oauth/usage*)
         [ -n "${MOCK_CURL_LOG:-}" ] && echo "usage" >> "$MOCK_CURL_LOG"
+        [ -n "${MOCK_CURL_ARGS:-}" ] && printf '%s\n' "$@" > "$MOCK_CURL_ARGS"
+        [ -n "${MOCK_CURL_STDIN:-}" ] && cat > "$MOCK_CURL_STDIN"
         [ -n "${MOCK_USAGE_FAIL:-}" ] && exit 6
         printf '%s\n%s' "${MOCK_USAGE_BODY:-{\}}" "${MOCK_USAGE_CODE:-200}"
         ;;
@@ -1113,6 +1117,13 @@ for _ in 1 2; do OUTPUT47=$(run46 "work/eu=$ENV46/work"); done
 assert_eq "$(usage_field "$OUTPUT47" PROFILES)" "work/eu" "a profile name can hold a slash"
 assert_eq "$(grep -c usage "$ENV46/log")" "1" "a profile name with a slash still gets its cache"
 assert_eq "$(usage_field "$(run46 "all=$ENV46/work")" PROFILES)" "all_" "a profile called all does not clash with the All tab"
+
+# The token must not show up in the process list
+ENV_ARGV=$(setup_env "test-argv")
+echo '{"claudeAiOauth":{"accessToken":"secret-token"}}' > "$ENV_ARGV/.claude/.credentials.json"
+MOCK_CURL_ARGS="$ENV_ARGV/args" MOCK_CURL_STDIN="$ENV_ARGV/stdin" run_script "$ENV_ARGV" > /dev/null
+assert_eq "$(grep -c secret-token "$ENV_ARGV/args")" "0" "token is not in curl's arguments"
+assert_eq "$(cat "$ENV_ARGV/stdin")" "Authorization: Bearer secret-token" "token is sent as a header through stdin"
 
 # ============================================================
 echo ""
