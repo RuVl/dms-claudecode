@@ -1089,6 +1089,31 @@ for _ in 1 2 3; do MOCK_PRICES_LOG="$ENV44/log" run_script "$ENV44" > /dev/null;
 assert_eq "$(wc -l < "$ENV44/log")" "1" "prices: a failed download is not repeated on every refresh"
 assert_eq "$(jq -c . "$ENV44/.claude/pricing-cache.json")" "$OLD_PRICES" "prices: a failed download keeps the old ones"
 
+# --- A custom profile without ~/.claude ---
+ENV46="$TMPDIR_ROOT/test46"
+mkdir -p "$ENV46/work/projects/p"
+make_jsonl_line "$TODAY" claude-opus-5-9 10 0 0 0 s > "$ENV46/work/projects/p/a.jsonl"
+echo '{"claudeAiOauth":{"accessToken":"t","subscriptionType":"max"}}' > "$ENV46/work/.credentials.json"
+run46() {
+    MOCK_USAGE_BODY='{"five_hour":{"utilization":40,"resets_at":"2099-01-01T00:00:00Z"}}' MOCK_CURL_LOG="$ENV46/log" \
+        MOCK_PRICES_LOG="$ENV46/log" MOCK_PRICES_FILE="$PRICES" run_script "$ENV46" "$@"
+}
+OUTPUT46=$(run46 "work=$ENV46/work")
+assert_eq "$(usage_field "$OUTPUT46" FIVE_HOUR_UTIL)" "40" "only a custom profile: its rate limits reach the pill"
+assert_eq "$(usage_field "$OUTPUT46" AUTH_STATE)" "ok" "only a custom profile: its sign-in state reaches the pill"
+assert_eq "$(usage_field "$OUTPUT46" SUBSCRIPTION_TYPE)" "max" "only a custom profile: its subscription is shown"
+assert_eq "$(usage_field "$OUTPUT46" TODAY_COST)" "40.00" "without ~/.claude: costs are computed"
+run46 "work=$ENV46/work" > /dev/null
+assert_eq "$(sort "$ENV46/log" | tr '\n' ' ')" "prices usage " "without ~/.claude: prices and usage are cached"
+assert_eq "$([ -e "$ENV46/.claude" ] || echo no)" "no" "without ~/.claude: the folder is not created"
+
+# --- Profile names that are awkward as a file name or in the widget ---
+rm "$ENV46/log"
+for _ in 1 2; do OUTPUT47=$(run46 "work/eu=$ENV46/work"); done
+assert_eq "$(usage_field "$OUTPUT47" PROFILES)" "work/eu" "a profile name can hold a slash"
+assert_eq "$(grep -c usage "$ENV46/log")" "1" "a profile name with a slash still gets its cache"
+assert_eq "$(usage_field "$(run46 "all=$ENV46/work")" PROFILES)" "all_" "a profile called all does not clash with the All tab"
+
 # ============================================================
 echo ""
 echo "Results: $PASS passed, $FAIL failed"

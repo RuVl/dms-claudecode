@@ -6,10 +6,13 @@ trap 'rm -rf "$TMPDIR_ROOT"' EXIT
 
 CLAUDE_DIR="${HOME}/.claude"
 STATS_CACHE="${CLAUDE_DIR}/stats-cache.json"
-PRICING_CACHE="${CLAUDE_DIR}/pricing-cache.json"
-USAGE_CACHE="${CLAUDE_DIR}/usage-cache.json"
 USAGE_CACHE_TTL=90  # seconds, below the 2 min minimum refresh interval
 SCRIPT_CACHE="${XDG_CACHE_HOME:-${HOME}/.cache}/dms-claude-usage"
+# With only a custom CLAUDE_CONFIG_DIR there may be no ~/.claude to write to
+CACHE_DIR="$CLAUDE_DIR"
+[ -d "$CACHE_DIR" ] || { CACHE_DIR="$SCRIPT_CACHE"; mkdir -p "$CACHE_DIR" 2>/dev/null || true; }
+PRICING_CACHE="${CACHE_DIR}/pricing-cache.json"
+USAGE_CACHE="${CACHE_DIR}/usage-cache.json"
 PRICING_RETRY=3600  # seconds between attempts to refresh the prices
 LITELLM_URL="https://raw.githubusercontent.com/BerriAI/litellm/main/model_prices_and_context_window.json"
 
@@ -520,6 +523,8 @@ add_profile() {
 
     # , | : are output delimiters, they cannot survive in a profile name
     name="${name//[,|:]/}"
+    # The widget uses "all" for its aggregate tab
+    [ "$name" = "all" ] && name="all_"
     [ -n "$name" ] || return 0
     [ -n "$dir" ] || return 0
 
@@ -596,7 +601,10 @@ for idx in "${!PROFILE_DIRS[@]}"; do
     if [ "$pname" = "default" ]; then
         prof_cache="$USAGE_CACHE"
     else
-        prof_cache="${CLAUDE_DIR}/usage-cache-${pname}.json"
+        # A name can hold characters a file name can't, or that make two alike
+        safe_name="${pname//[^[:alnum:]._-]/_}"
+        [ "$safe_name" = "$pname" ] || safe_name="${safe_name}-$(printf '%s' "$pname" | cksum | cut -d' ' -f1)"
+        prof_cache="${CACHE_DIR}/usage-cache-${safe_name}.json"
     fi
 
     (
@@ -667,8 +675,9 @@ for idx in "${!TMPFILES[@]}"; do
         p_auth=$(grep "^AUTH_STATE=" "$usage_tmpf" 2>/dev/null | cut -d= -f2- || echo "missing")
     fi
 
-    # Default profile drives the top-level aggregate fields
-    if [ "$pname" = "default" ]; then
+    # The first profile drives the top-level aggregate fields: the default one
+    # if there is one, it is always added first
+    if [ "$idx" -eq 0 ]; then
         SUBSCRIPTION_TYPE="$p_sub"
         RATE_LIMIT_TIER="$p_tier"
         FIVE_HOUR_UTIL="$p_5u"
