@@ -33,6 +33,8 @@ setup_env() {
 #   MOCK_USAGE_CODE  HTTP status printed by -w (default 200)
 #   MOCK_USAGE_FAIL  non-empty: exit 6 with no output, like a network failure
 #   MOCK_CURL_LOG    file that gets one line per usage request
+# The LiteLLM price list honours MOCK_PRICES_FILE, MOCK_PRICES_LOG and
+# MOCK_PRICES_SLEEP (seconds).
 mock_curl="$TMPDIR_ROOT/curl"
 cat > "$mock_curl" << 'CURLEOF'
 #!/usr/bin/env bash
@@ -42,6 +44,12 @@ case "$*" in
         [ -n "${MOCK_USAGE_FAIL:-}" ] && exit 6
         printf '%s\n%s' "${MOCK_USAGE_BODY:-{\}}" "${MOCK_USAGE_CODE:-200}"
         ;;
+    *model_prices_and_context_window*)
+        [ -n "${MOCK_PRICES_LOG:-}" ] && echo "prices" >> "$MOCK_PRICES_LOG"
+        [ -n "${MOCK_PRICES_SLEEP:-}" ] && sleep "$MOCK_PRICES_SLEEP"
+        if [ -n "${MOCK_PRICES_FILE:-}" ]; then cat "$MOCK_PRICES_FILE"; else echo '{}'; fi
+        ;;
+    *api.frankfurter.dev/v1/latest*) echo '{"rates":{"EUR":0.5}}' ;;
     *) echo '{}' ;;
 esac
 CURLEOF
@@ -1012,6 +1020,74 @@ make_jsonl_line "$TODAY" claude-opus-4 33 0 0 0 s1 > "$ENV41/.claude/projects/te
 : > "$ENV41/.cache"
 assert_eq "$(week_tokens "$ENV41")" "33" "cache: unusable cache folder falls back to a full scan"
 assert_eq "$(week_tokens "$ENV41")" "33" "cache: fallback works on every run"
+
+# --- Prices per model ---
+# Round numbers, in dollars per token, so expected costs can be read off.
+PRICES="$TMPDIR_ROOT/prices.json"
+cat > "$PRICES" << 'PRICESEOF'
+{
+  "claude-opus-5": {"input_cost_per_token": 5, "output_cost_per_token": 50, "cache_read_input_token_cost": 0.5, "cache_creation_input_token_cost": 6, "cache_creation_input_token_cost_above_1hr": 10},
+  "claude-opus-5-9": {"input_cost_per_token": 4, "output_cost_per_token": 40, "cache_read_input_token_cost": 0.4, "cache_creation_input_token_cost": 5, "cache_creation_input_token_cost_above_1hr": 8, "provider_specific_entry": {"us": 1.1, "fast": 2}},
+  "claude-opus-5-10": {"input_cost_per_token": 1, "output_cost_per_token": 10, "cache_read_input_token_cost": 0.1, "cache_creation_input_token_cost": 2},
+  "claude-sonnet-4-5": {"input_cost_per_token": 3, "output_cost_per_token": 15},
+  "claude-sonnet-4-5-20250929-v1:0": {"input_cost_per_token": 99, "output_cost_per_token": 99},
+  "claude-fable-5": {"input_cost_per_token": 7, "output_cost_per_token": 70},
+  "claude-haiku-5-5": {"input_cost_per_token": 1, "output_cost_per_token": 2, "cache_read_input_token_cost": 0.1, "cache_creation_input_token_cost": 1,
+    "input_cost_per_token_above_100k_tokens": 5, "output_cost_per_token_above_100k_tokens": 10, "cache_read_input_token_cost_above_100k_tokens": 0.5, "cache_creation_input_token_cost_above_100k_tokens": 5},
+  "gpt-5": {"input_cost_per_token": 1, "output_cost_per_token": 1}
+}
+PRICESEOF
+
+# Usage: cost_of <model> <usage json fields>
+cost_of() {
+    local dir
+    dir=$(setup_env "cost-$1-$RANDOM")
+    printf '{"type":"assistant","timestamp":"%sT12:00:00Z","sessionId":"s","message":{"model":"%s","usage":{%s}}}\n' \
+        "$TODAY" "$1" "$2" > "$dir/.claude/projects/test-project/a.jsonl"
+    usage_field "$(MOCK_PRICES_FILE="$PRICES" run_script "$dir")" TODAY_COST
+}
+IN='"input_tokens":10,"output_tokens":1'
+assert_eq "$(cost_of claude-opus-5 "$IN")" "100.00" "price: a model with one version number has its own price"
+assert_eq "$(cost_of claude-opus-5-9-20261201 "$IN")" "80.00" "price: an older version keeps its own price, date suffix or not"
+assert_eq "$(cost_of claude-opus-6 "$IN")" "20.00" "price: an unknown version costs as the newest, and 5-10 is newer than 5-9"
+assert_eq "$(cost_of us.anthropic.claude-opus-5-9-v1:0 "$IN")" "80.00" "price: provider prefix and suffix are ignored"
+assert_eq "$(cost_of claude-sonnet-4-5-20250929 "$IN")" "45.00" "price: the plain entry wins over a provider's dated one"
+assert_eq "$(cost_of claude-fable-5 "$IN")" "140.00" "price: a family with a single, one-number version is priced"
+assert_eq "$(cost_of claude-3-5-sonnet-20241022 "$IN")" "45.00" "price: old-style names fall back to their family"
+assert_eq "$(cost_of claude-opus-5-9 '"cache_creation_input_tokens":10,"cache_creation":{"ephemeral_1h_input_tokens":4,"ephemeral_5m_input_tokens":6}')" "62.00" "price: 1-hour cache writes have their own rate"
+assert_eq "$(cost_of claude-sonnet-4-5 '"cache_creation_input_tokens":10,"cache_creation":{"ephemeral_1h_input_tokens":10}')" "60.00" "price: without a listed rate a 1-hour cache write is twice the input"
+assert_eq "$(cost_of claude-haiku-5-5 '"input_tokens":40000,"cache_read_input_tokens":60000')" "46000.00" "price: a prompt at the long-context limit pays the base rate"
+assert_eq "$(cost_of claude-haiku-5-5 '"input_tokens":40000,"cache_read_input_tokens":60001,"output_tokens":1')" "230010.50" "price: past the limit the whole request pays the long-context rate"
+assert_eq "$(cost_of claude-opus-5-9 "$IN,\"speed\":\"fast\"")" "160.00" "price: fast mode multiplier"
+assert_eq "$(cost_of claude-opus-5-9 "$IN,\"inference_geo\":\"us\"")" "88.00" "price: US-only inference multiplier"
+
+ENV42=$(setup_env "test42")
+make_jsonl_line "$TODAY" us.anthropic.claude-opus-5-9-v1:0 10 0 0 0 s > "$ENV42/.claude/projects/test-project/a.jsonl"
+make_jsonl_line "$TODAY" "<synthetic>" 0 0 0 0 s2 >> "$ENV42/.claude/projects/test-project/a.jsonl"
+OUTPUT42=$(MOCK_PRICES_FILE="$PRICES" run_script "$ENV42")
+assert_eq "$(usage_field "$OUTPUT42" WEEK_MODELS)" "opus=10" "models: provider ids are grouped by family"
+assert_eq "$(usage_field "$OUTPUT42" WEEK_MESSAGES)" "1" "models: synthetic records are not messages"
+assert_eq "$(usage_field "$OUTPUT42" USD_EUR_RATE)" "0.5" "price: exchange rate is fetched"
+
+# --- Refreshing the prices ---
+OLD_PRICES='{"updated":"2020-01-01","usd_eur_rate":0.7,"models":{"opus":{"input":2,"output":0,"cache_read":0,"cache_write":0}}}'
+ENV43=$(setup_env "test43")
+make_jsonl_line "$TODAY" claude-opus-5-9 10 0 0 0 s > "$ENV43/.claude/projects/test-project/a.jsonl"
+echo "$OLD_PRICES" > "$ENV43/.claude/pricing-cache.json"
+START43=$(date +%s)
+OUTPUT43=$(MOCK_PRICES_LOG="$ENV43/log" MOCK_PRICES_SLEEP=4 MOCK_PRICES_FILE="$PRICES" run_script "$ENV43")
+assert_eq "$([ $(($(date +%s) - START43)) -lt 4 ] && echo quick)" "quick" "prices: a slow download does not hold up the refresh"
+assert_eq "$(usage_field "$OUTPUT43" TODAY_COST)" "20.00" "prices: the old ones are used meanwhile"
+for _ in $(seq 40); do grep -q "$TODAY" "$ENV43/.claude/pricing-cache.json" && break; sleep 0.25; done
+OUTPUT43=$(MOCK_PRICES_LOG="$ENV43/log" MOCK_PRICES_FILE="$PRICES" run_script "$ENV43")
+assert_eq "$(usage_field "$OUTPUT43" TODAY_COST)" "40.00" "prices: the next refresh has the new ones"
+assert_eq "$(wc -l < "$ENV43/log")" "1" "prices: downloaded once a day"
+
+ENV44=$(setup_env "test44")
+echo "$OLD_PRICES" > "$ENV44/.claude/pricing-cache.json"
+for _ in 1 2 3; do MOCK_PRICES_LOG="$ENV44/log" run_script "$ENV44" > /dev/null; sleep 0.3; done
+assert_eq "$(wc -l < "$ENV44/log")" "1" "prices: a failed download is not repeated on every refresh"
+assert_eq "$(jq -c . "$ENV44/.claude/pricing-cache.json")" "$OLD_PRICES" "prices: a failed download keeps the old ones"
 
 # ============================================================
 echo ""
