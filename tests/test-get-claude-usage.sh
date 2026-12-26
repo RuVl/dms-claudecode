@@ -1161,6 +1161,17 @@ mkdir -p "$ENV49/.cache/dms-claude-usage/v3/x"
 run_script "$ENV49" > /dev/null
 assert_eq "$(cd "$ENV49/.cache/dms-claude-usage" && echo v*)" "v4" "caches of earlier versions are removed"
 
+# A cached percentage is wrong once its window has reset
+ENV_RESET=$(setup_env "test-reset")
+echo '{"claudeAiOauth":{"accessToken":"t"}}' > "$ENV_RESET/.claude/.credentials.json"
+usage_after_reset() { # <reset, seconds from now>
+    jq -nc --arg id "$ENV_RESET/.claude/.credentials.json" --argjson at "$1" '{cached_at: (now - 30 | floor), identity: $id,
+        data: {five_hour: {utilization: 95, resets_at: (now + $at | strftime("%Y-%m-%dT%H:%M:%S.123456+00:00"))}, seven_day: null}}' > "$ENV_RESET/.claude/usage-cache.json"
+    usage_field "$(MOCK_USAGE_BODY='{"five_hour":{"utilization":1,"resets_at":"2099-01-01T00:00:00Z"}}' run_script "$ENV_RESET")" FIVE_HOUR_UTIL
+}
+assert_eq "$(usage_after_reset 60)" "95" "usage cache: used until the window resets"
+assert_eq "$(usage_after_reset -10)" "1" "usage cache: not used once the window has reset"
+
 # ============================================================
 echo ""
 echo "Results: $PASS passed, $FAIL failed"
