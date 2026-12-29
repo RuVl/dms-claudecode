@@ -1172,28 +1172,6 @@ usage_after_reset() { # <reset, seconds from now>
 assert_eq "$(usage_after_reset 60)" "95" "usage cache: used until the window resets"
 assert_eq "$(usage_after_reset -10)" "1" "usage cache: not used once the window has reset"
 
-# --- Limits of single models, sources and extra usage ---
-ENV50=$(setup_env "test50")
-echo '{"claudeAiOauth":{"accessToken":"t"}}' > "$ENV50/.claude/.credentials.json"
-details() { # <members of the API answer besides five_hour>
-    rm -f "$ENV50/.claude/usage-cache.json"
-    usage_field "$(MOCK_USAGE_BODY="{\"five_hour\":{\"utilization\":1}$1}" run_script "$ENV50")" PROFILE_DETAILS
-}
-SCOPED='{"kind":"weekly_scoped","group":"weekly","percent":41,"percent_precise":40.6,"resets_at":"R","scope":{"model":{"id":null,"display_name":"Fable, =: 5"},"surface":null}}'
-assert_eq "$(details ',"limits":[{"kind":"session","group":"session","percent":9,"scope":null},{"kind":"weekly_all","group":"weekly","percent":12,"scope":null},'"$SCOPED]")" \
-    '{"default":{"limits":[{"name":"Fable, =: 5","percent":40.6,"reset":"R"}]}}' "details: only the limits of single models"
-assert_eq "$(details ',"seven_day_opus":{"utilization":7,"resets_at":"R"},"seven_day_sonnet":null')" \
-    '{"default":{"limits":[{"name":"Opus","percent":7,"reset":"R"}]}}' "details: windows per model of older answers"
-assert_eq "$(details ',"seven_day_breakdown":{"rows":[{"key":"chat","display_name":"Chats","percent_of_limit":3},{"key":"claude_code","display_name":"Claude Code","percent_of_limit":12},{"key":"other","display_name":"Other","percent_of_limit":0}]}')" \
-    '{"default":{"sources":[{"name":"Claude Code","percent":12},{"name":"Chats","percent":3}]}}' "details: what used up the week"
-assert_eq "$(details ',"seven_day_breakdown":{"rows":[{"key":"claude_code","display_name":"Claude Code","percent_of_limit":12}]}')" \
-    '{"default":{}}' "details: no sources if Claude Code is the only one"
-assert_eq "$(details ',"spend":{"enabled":true,"percent":16,"used":{"amount_minor":320,"currency":"USD","exponent":2},"limit":{"amount_minor":2000,"currency":"USD","exponent":2}}')" \
-    '{"default":{"extra":{"percent":16,"used":3.2,"limit":20,"currency":"USD"}}}' "details: extra usage in money"
-assert_eq "$(details ',"spend":{"enabled":false,"percent":0},"extra_usage":{"is_enabled":true,"utilization":5}')" \
-    '{"default":{"extra":{"percent":5,"used":null,"limit":null,"currency":"USD"}}}' "details: extra usage without amounts"
-assert_eq "$(details ',"limits":"unexpected","spend":[],"seven_day_breakdown":7')" '{"default":{}}' "details: an answer of another shape shows nothing"
-
 # ============================================================
 echo ""
 echo "Results: $PASS passed, $FAIL failed"

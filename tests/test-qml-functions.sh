@@ -560,16 +560,6 @@ assert_json "$(reset_since $RESET $((RESET_MS - 60000)) $RESET_MS)" "true" "rese
 assert_json "$(reset_since $RESET $((RESET_MS + 1000)) $((RESET_MS + 60000)))" "false" "resetSince: only until the next run"
 assert_json "$(reset_since '' 0 $RESET_MS)" "false" "resetSince: no reset time"
 
-helper() { run_js "var countdownNow = $RESET_MS; $(widget_function "$1") console.log($2)"; }
-assert_json "$(helper timeLeft "timeLeft('2026-01-03T05:30:00Z')")" "2d 5h" "timeLeft: days"
-assert_json "$(helper timeLeft "timeLeft('2026-01-01T03:07:00Z')")" "3h 07m" "timeLeft: hours"
-assert_json "$(helper timeLeft "[timeLeft('2025-12-31T00:00:00Z'), timeLeft('')].join('|')")" "|" "timeLeft: over or unknown"
-# shellcheck disable=SC2016  # dollars, not a variable
-assert_json "$(helper extraLabel "extraLabel({percent: 16, used: 3.2, limit: 20, currency: 'USD'})")" '$3.20 / $20.00' "extraLabel: used and limit"
-assert_json "$(helper extraLabel "extraLabel({percent: 16, used: 3.2, limit: null, currency: 'EUR'})")" '3.20 EUR' "extraLabel: no limit"
-assert_json "$(helper extraLabel "extraLabel({percent: 16.4, used: null})")" '16%' "extraLabel: no amounts"
-assert_json "$(helper sourcesLabel "sourcesLabel([{name: 'Claude Code', percent: 12}, {name: 'Chats', percent: 0.3}])")" 'Claude Code 12% · Chats <1%' "sourcesLabel"
-
 # ============================================================
 echo ""
 echo "Results: $PASS passed, $FAIL failed"

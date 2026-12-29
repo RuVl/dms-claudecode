@@ -85,8 +85,6 @@ The plugin runs a lightweight bash script at the configured interval that:
 3. Scans `<config dir>/projects/` for every discovered profile (see above) for token consumption statistics — each profile is processed in parallel
 4. Fetches model pricing from LiteLLM and USD/EUR exchange rate from ECB (cached daily in `~/.claude/pricing-cache.json`)
 
-The 7-day card also lists what else the API reports: the weekly limits of single models, how much of the week went to Claude Code, chats and other products (once there is more than Claude Code), and paid extra usage if it is turned on.
-
 Costs use the price of each exact model version, with 1-hour cache writes, long prompts, fast mode and US-only inference at their own rates. A version LiteLLM doesn't list yet is priced as the newest one of its family. Only the very first run waits for the prices. After that they refresh in the background, at most once an hour, so an unreachable GitHub doesn't delay the rate limits.
 
 Transcripts are read incrementally: the rows already extracted from each file are kept in `~/.cache/dms-claude-usage/`, so after the first scan a refresh only parses what was appended since. The folder can be deleted at any time; the next refresh rebuilds it.

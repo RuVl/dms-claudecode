@@ -412,48 +412,10 @@ count_profile_tokens() {
         }' > "$out_file" 2>/dev/null || true
 }
 
-# --- What the usage API says beyond the two rate windows ---
-# Usage: usage_details <api_response>
-# Prints one line of JSON, a key only if there is something to show:
-#   limits   [{name, percent, reset}]  weekly limits of single models
-#   sources  [{name, percent}]         what used up the week, in percent of its limit;
-#                                      not if Claude Code is all there is
-#   extra    {percent, used, limit, currency}  paid usage beyond the plan, if turned on
-usage_details() {
-    printf '%s' "$1" | jq -c '
-        def scope_name: [(.scope | .model?.display_name?, .model?.id?, .surface?.display_name?, .surface?), .scope_key?]
-            | map(strings | select(. != "")) | first // empty;
-        def as_number: if type == "number" then . else empty end;
-        def money: if (.amount_minor? | type) == "number"
-            then .amount_minor / pow(10; .exponent // 2) else null end;
-        [.limits[]? | select(.group == "weekly" and .scope != null)
-            | {name: scope_name, percent: ((.percent_precise | as_number) // (.percent | as_number) // 0), reset: (.resets_at // "")}] as $scoped
-        # Older answers have a window per model instead
-        | (if ($scoped | length) > 0 then $scoped else
-            [["Opus", .seven_day_opus], ["Sonnet", .seven_day_sonnet]
-                | select((.[1].utilization? | type) == "number")
-                | {name: .[0], percent: .[1].utilization, reset: (.[1].resets_at // "")}] end) as $limits
-        | [.seven_day_breakdown?.rows[]? | select((.percent_of_limit? | type) == "number" and .percent_of_limit > 0)] as $rows
-        | (if all($rows[]; .key == "claude_code") then [] else
-            $rows | sort_by(-.percent_of_limit) | map({name: (.display_name // .key), percent: .percent_of_limit}) end) as $sources
-        | (if .spend.enabled? == true then .spend
-            elif .extra_usage.is_enabled? == true then {percent: .extra_usage.utilization}
-            else null end) as $spend
-        | (if $spend then {
-                percent: (($spend.percent | as_number) // 0),
-                used: ($spend.used | money),
-                limit: ($spend.limit | money),
-                currency: ($spend.used.currency? // "USD")
-            } else null end) as $extra
-        | {limits: $limits, sources: $sources, extra: $extra}
-        | with_entries(select(.value != null and .value != []))' 2>/dev/null || echo '{}'
-}
-
 # --- Per-profile credentials + API usage fetcher ---
 # Usage: fetch_profile_usage <credentials_file> <cache_file> <out_tmpfile>
 # Writes SUBSCRIPTION_TYPE, RATE_LIMIT_TIER, FIVE_HOUR_UTIL, FIVE_HOUR_RESET,
-#        SEVEN_DAY_UTIL, SEVEN_DAY_RESET, EXTRA_USAGE_ENABLED, AUTH_STATE, DETAILS
-#        (JSON, see usage_details) to out_tmpfile
+#        SEVEN_DAY_UTIL, SEVEN_DAY_RESET, EXTRA_USAGE_ENABLED, AUTH_STATE to out_tmpfile
 # AUTH_STATE: ok | missing | expired | rate_limited | stale
 #   ok            live (or fresh-cache) response
 #   missing       no credentials file / no access token
@@ -471,8 +433,8 @@ fetch_profile_usage() {
     local auth_state="missing"
 
     if [ ! -f "$creds_file" ]; then
-        printf 'SUBSCRIPTION_TYPE=%s\nRATE_LIMIT_TIER=%s\nFIVE_HOUR_UTIL=%s\nFIVE_HOUR_RESET=%s\nSEVEN_DAY_UTIL=%s\nSEVEN_DAY_RESET=%s\nEXTRA_USAGE_ENABLED=%s\nAUTH_STATE=%s\nDETAILS=%s\n' \
-            "$sub_type" "$tier" "$five_util" "$five_reset" "$seven_util" "$seven_reset" "$extra" "$auth_state" "{}" > "$out_file"
+        printf 'SUBSCRIPTION_TYPE=%s\nRATE_LIMIT_TIER=%s\nFIVE_HOUR_UTIL=%s\nFIVE_HOUR_RESET=%s\nSEVEN_DAY_UTIL=%s\nSEVEN_DAY_RESET=%s\nEXTRA_USAGE_ENABLED=%s\nAUTH_STATE=%s\n' \
+            "$sub_type" "$tier" "$five_util" "$five_reset" "$seven_util" "$seven_reset" "$extra" "$auth_state" > "$out_file"
         return
     fi
 
@@ -565,8 +527,8 @@ fetch_profile_usage() {
     seven_reset=$(echo "$api_resp" | jq -r '.seven_day.resets_at // ""')
     extra=$(echo "$api_resp" | jq -r '.extra_usage.is_enabled // false')
 
-    printf 'SUBSCRIPTION_TYPE=%s\nRATE_LIMIT_TIER=%s\nFIVE_HOUR_UTIL=%s\nFIVE_HOUR_RESET=%s\nSEVEN_DAY_UTIL=%s\nSEVEN_DAY_RESET=%s\nEXTRA_USAGE_ENABLED=%s\nAUTH_STATE=%s\nDETAILS=%s\n' \
-        "$sub_type" "$tier" "$five_util" "$five_reset" "$seven_util" "$seven_reset" "$extra" "$auth_state" "$(usage_details "$api_resp")" > "$out_file"
+    printf 'SUBSCRIPTION_TYPE=%s\nRATE_LIMIT_TIER=%s\nFIVE_HOUR_UTIL=%s\nFIVE_HOUR_RESET=%s\nSEVEN_DAY_UTIL=%s\nSEVEN_DAY_RESET=%s\nEXTRA_USAGE_ENABLED=%s\nAUTH_STATE=%s\n' \
+        "$sub_type" "$tier" "$five_util" "$five_reset" "$seven_util" "$seven_reset" "$extra" "$auth_state" > "$out_file"
 }
 
 # --- Collect profile list ---
@@ -700,7 +662,6 @@ PROF_FIVE_HOUR_RESET_LIST=""
 PROF_SEVEN_DAY_RESET_LIST=""
 PROF_EXTRA_USAGE_LIST=""
 PROF_AUTH_STATE_LIST=""
-PROF_DETAILS="{}"
 
 for idx in "${!TMPFILES[@]}"; do
     tmpf="${TMPFILES[$idx]}"
@@ -722,7 +683,7 @@ for idx in "${!TMPFILES[@]}"; do
 
     # Read per-profile usage/subscription
     p_sub="unknown"; p_tier="unknown"
-    p_5u=0; p_5r=""; p_7u=0; p_7r=""; p_extra="false"; p_auth="missing"; p_details="{}"
+    p_5u=0; p_5r=""; p_7u=0; p_7r=""; p_extra="false"; p_auth="missing"
     if [ -f "$usage_tmpf" ]; then
         p_sub=$(grep "^SUBSCRIPTION_TYPE=" "$usage_tmpf" 2>/dev/null | cut -d= -f2- || echo "unknown")
         p_tier=$(grep "^RATE_LIMIT_TIER=" "$usage_tmpf" 2>/dev/null | cut -d= -f2- || echo "unknown")
@@ -732,7 +693,6 @@ for idx in "${!TMPFILES[@]}"; do
         p_7r=$(grep "^SEVEN_DAY_RESET=" "$usage_tmpf" 2>/dev/null | cut -d= -f2- || echo "")
         p_extra=$(grep "^EXTRA_USAGE_ENABLED=" "$usage_tmpf" 2>/dev/null | cut -d= -f2- || echo "false")
         p_auth=$(grep "^AUTH_STATE=" "$usage_tmpf" 2>/dev/null | cut -d= -f2- || echo "missing")
-        p_details=$(grep "^DETAILS=" "$usage_tmpf" 2>/dev/null | cut -d= -f2- || echo "{}")
     fi
 
     # The first profile drives the top-level aggregate fields: the default one
@@ -794,8 +754,6 @@ for idx in "${!TMPFILES[@]}"; do
     PROF_SEVEN_DAY_RESET_LIST="${PROF_SEVEN_DAY_RESET_LIST:+${PROF_SEVEN_DAY_RESET_LIST},}${pname}:${p_7r}"
     PROF_EXTRA_USAGE_LIST="${PROF_EXTRA_USAGE_LIST:+${PROF_EXTRA_USAGE_LIST},}${pname}:${p_extra}"
     PROF_AUTH_STATE_LIST="${PROF_AUTH_STATE_LIST:+${PROF_AUTH_STATE_LIST},}${pname}:${p_auth}"
-    # JSON, since the names in it can hold any character
-    PROF_DETAILS=$(printf '%s' "$PROF_DETAILS" | jq -c --arg name "$pname" --argjson details "${p_details:-"{}"}" '.[$name] = $details' 2>/dev/null || echo "$PROF_DETAILS")
 
     rm -f "$tmpf" "$usage_tmpf"
 done
@@ -857,4 +815,3 @@ echo "PROFILE_FIVE_HOUR_RESET=${PROF_FIVE_HOUR_RESET_LIST}"
 echo "PROFILE_SEVEN_DAY_RESET=${PROF_SEVEN_DAY_RESET_LIST}"
 echo "PROFILE_EXTRA_USAGE=${PROF_EXTRA_USAGE_LIST}"
 echo "PROFILE_AUTH_STATE=${PROF_AUTH_STATE_LIST}"
-echo "PROFILE_DETAILS=${PROF_DETAILS}"
